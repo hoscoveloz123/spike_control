@@ -1,439 +1,874 @@
+
+import asyncio
+import threading
 import tkinter as tk
-import spremote
+from spikeprime import connect
+
 
 # ============================================================
-# CONFIGURACIÓN DE PUERTOS
+# CONFIGURACION DEL HUB
 # ============================================================
 
-PUERTO = "/dev/ttyACM0"
+MAC_HUB = "74:A5:8C:07:93:96"
+NOMBRE_HUB = "SPIKE MARK1"
+SLOT = 19
 
-# Motores
-PUERTO_IZQUIERDA = "B"
-PUERTO_DERECHA = "F"
-PUERTO_CATAPULTA = "E"
+# B = Traccion derecha
+# F = Traccion izquierda
+# E = Catapulta
+# A = Elevacion (pendiente de confirmar)
 
-# Sensores
-PUERTO_SENSOR_DISTANCIA = "D"
-PUERTO_SENSOR_COLOR = "C"
-
-# ============================================================
-# CONFIGURACIÓN DEL DISPARO AUTOMÁTICO Y UMBRAL DE COLOR
-# ============================================================
-
-DISTANCIA_OBJETIVO = 63.5       # cm
-TOLERANCIA = 1.0                # ±1 cm
-
-POTENCIA_AUTOMATICA = 70        # %
-TIEMPO_DISPARO = 4              # segundos
-
-UMBRAL_NEGRO = 10               # Si los valores son menores a este número, se considera NEGRO
 
 # ============================================================
-# VARIABLES
+# COMUNICACION BLUETOOTH
 # ============================================================
 
-automatico_activo = False
-disparando = False
-objetivo_detectado = False
+class SpikeBluetooth:
 
-desea_avanzar = False           
-es_color_negro = False
-texto_color_mostrar = "Ninguno"
+    def __init__(self, on_status=None):
 
-# ============================================================
-# CONEXIÓN CON EL HUB
-# ============================================================
+        self.on_status = on_status
+        self.loop = None
+        self.hub = None
 
-try:
-    hub = spremote.Hub(PUERTO)
+        self.connected = threading.Event()
+        self.ready = threading.Event()
+        self.closing = threading.Event()
 
-    motor_izq = spremote.Motor(hub, PUERTO_IZQUIERDA, lock=False)
-    motor_der = spremote.Motor(hub, PUERTO_DERECHA, lock=False)
-    motor_catapulta = spremote.Motor(hub, PUERTO_CATAPULTA, lock=False)
+        self.queue = None
 
-    sensor_distancia = spremote.DistanceSensor(hub, PUERTO_SENSOR_DISTANCIA)
+        self.thread = threading.Thread(
+            target=self._thread_main,
+            daemon=True
+        )
 
-    try:
-        sensor_color = spremote.ColorSensor(hub, PUERTO_SENSOR_COLOR)
-        color_conectado = True
-    except Exception as e_col:
-        print(f"⚠️ Aviso: No se pudo conectar el sensor de color en puerto {PUERTO_SENSOR_COLOR}:", e_col)
-        sensor_color = None
-        color_conectado = False
+        self.thread.start()
 
-    conexion_correcta = True
-    print("✅ Conexión con el Hub establecida con éxito en /dev/ttyACM0")
+    def _notify(self, message):
 
-except Exception as e:
-    conexion_correcta = False
-    color_conectado = False
-    print("❌ ERROR AL CONECTAR CON EL HUB:", e)
+        print(message)
 
-# ============================================================
-# VENTANA
-# ============================================================
+        if self.on_status:
+            self.on_status(message)
 
-ventana = tk.Tk()
-ventana.title("Control LEGO SPIKE Prime")
-ventana.geometry("800x920")
-ventana.resizable(True, True)
+    def _thread_main(self):
 
-# ============================================================
-# VARIABLES DE LA INTERFAZ
-# ============================================================
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
 
-potencia_ruedas = tk.IntVar(value=50)
-potencia_catapulta = tk.IntVar(value=70)
-
-# ============================================================
-# FUNCIONES DE MOVIMIENTO
-# ============================================================
-
-def detener_robot():
-    global desea_avanzar
-    desea_avanzar = False
-    if not conexion_correcta:
-        return
-    try:
-        motor_izq.stop()
-        motor_der.stop()
-        etiqueta_movimiento.config(text="🛑 Robot detenido")
-    except Exception as e:
-        print("Error deteniendo robot:", e)
-
-def adelante():
-    global desea_avanzar
-    if not conexion_correcta:
-        return
-
-    desea_avanzar = True
-
-    # REGLA: AVANZAR SOLO SI NO ES NEGRO
-    if not es_color_negro:
-        potencia = potencia_ruedas.get()
         try:
-            motor_izq.start(potencia)
-            motor_der.start(-potencia)
-            etiqueta_movimiento.config(text="⬆️ Avanzando (Color 'NEGRO' detectado)")
-        except Exception as e:
-            print("Error al avanzar:", e)
-    else:
-        detener_robot()
-        etiqueta_movimiento.config(text=f"🛑 Bloqueado: Color NO NEGRO detectado ({texto_color_mostrar})")
+            self.loop.run_until_complete(
+                self._session()
+            )
 
-def atras():
-    global desea_avanzar
-    desea_avanzar = False
-    if not conexion_correcta:
-        return
-    potencia = potencia_ruedas.get()
-    try:
-        motor_izq.start(-potencia)
-        motor_der.start(potencia)
-        etiqueta_movimiento.config(text="⬇️ Retrocediendo")
-    except Exception as e:
-        print("Error al retroceder:", e)
+        except Exception as exc:
+            self._notify(
+                f"Error Bluetooth: {exc}"
+            )
 
-def izquierda():
-    global desea_avanzar
-    desea_avanzar = False
-    if not conexion_correcta:
-        return
-    potencia = potencia_ruedas.get()
-    try:
-        motor_izq.start(-potencia)
-        motor_der.start(-potencia)
-        etiqueta_movimiento.config(text="⬅️ Girando izquierda")
-    except Exception as e:
-        print("Error al girar izquierda:", e)
+        finally:
+            self.connected.clear()
+            self.ready.set()
+            self.loop.close()
 
-def derecha():
-    global desea_avanzar
-    desea_avanzar = False
-    if not conexion_correcta:
-        return
-    potencia = potencia_ruedas.get()
-    try:
-        motor_izq.start(potencia)
-        motor_der.start(potencia)
-        etiqueta_movimiento.config(text="➡️ Girando derecha")
-    except Exception as e:
-        print("Error al girar derecha:", e)
+    async def _session(self):
 
-def actualizar_potencia_ruedas(valor):
-    etiqueta_potencia_ruedas.config(text=f"{int(float(valor))}%")
+        self._notify(
+            f"Buscando {NOMBRE_HUB} por Bluetooth..."
+        )
 
-# ============================================================
-# FUNCIONES MANUALES DE CATAPULTA
-# ============================================================
-
-def catapulta_arriba():
-    if not conexion_correcta or disparando:
-        return
-    try:
-        motor_catapulta.start(potencia_catapulta.get())
-        etiqueta_estado_catapulta.config(text="⬆️ Catapulta subiendo")
-    except Exception as e:
-        print("Error catapulta:", e)
-
-def catapulta_abajo():
-    if not conexion_correcta or disparando:
-        return
-    try:
-        motor_catapulta.start(-potencia_catapulta.get())
-        etiqueta_estado_catapulta.config(text="⬇️ Catapulta bajando")
-    except Exception as e:
-        print("Error catapulta:", e)
-
-def detener_catapulta():
-    if not conexion_correcta:
-        return
-    try:
-        motor_catapulta.stop()
-        etiqueta_estado_catapulta.config(text="🛑 Catapulta detenida")
-    except Exception as e:
-        print("Error deteniendo catapulta:", e)
-
-def actualizar_potencia_catapulta(valor):
-    etiqueta_potencia_catapulta.config(text=f"{int(float(valor))}%")
-
-# ============================================================
-# MODOS Y DISPARO AUTOMÁTICO
-# ============================================================
-
-def activar_manual():
-    global automatico_activo, disparando, objetivo_detectado
-    automatico_activo = False
-    objetivo_detectado = False
-    if disparando:
         try:
-            motor_catapulta.stop()
-        except Exception:
-            pass
-    disparando = False
-    etiqueta_modo.config(text="🕹️ MODO MANUAL")
-    etiqueta_estado.config(text="Control manual activado")
-    etiqueta_estado_catapulta.config(text="Lista para control manual")
 
-def activar_automatico():
-    global automatico_activo, objetivo_detectado
-    automatico_activo = True
-    objetivo_detectado = False
-    etiqueta_modo.config(text="🤖 MODO AUTOMÁTICO")
-    etiqueta_estado.config(text="Esperando objetivo...")
-    etiqueta_estado_catapulta.config(text=f"Objetivo: {DISTANCIA_OBJETIVO} cm")
+            async with await connect(
+                address=MAC_HUB
+            ) as hub:
 
-def disparar_automatico():
-    global disparando
-    if not conexion_correcta or disparando:
-        return
-    disparando = True
-    etiqueta_estado.config(text="🚀 DISPARANDO...")
-    etiqueta_estado_catapulta.config(text="Motor E: 70% durante 4 segundos")
-    try:
-        motor_catapulta.start(POTENCIA_AUTOMATICA)
-        ventana.after(TIEMPO_DISPARO * 1000, terminar_disparo)
-    except Exception as e:
-        print("Error durante el disparo:", e)
-        disparando = False
+                self.hub = hub
+                self.queue = asyncio.Queue()
 
-def terminar_disparo():
-    global disparando
-    try:
-        motor_catapulta.stop()
-    except Exception as e:
-        print("Error deteniendo catapulta:", e)
-    disparando = False
-    etiqueta_estado.config(text="🛑 Disparo terminado")
-    etiqueta_estado_catapulta.config(text="Esperando nuevo objetivo...")
+                name = await hub.get_name()
+
+                self.connected.set()
+
+                self._notify(
+                    f"Conectado a {name} | "
+                    f"Firmware: {hub.info.firmware_version}"
+                )
+
+                self.ready.set()
+
+                while not self.closing.is_set():
+
+                    try:
+                        source = await asyncio.wait_for(
+                            self.queue.get(),
+                            timeout=0.2
+                        )
+
+                    except asyncio.TimeoutError:
+                        continue
+
+                    try:
+
+                        await hub.run(
+                            source,
+                            slot=SLOT
+                        )
+
+                        self._notify(
+                            "Orden enviada al Hub."
+                        )
+
+                    except Exception as exc:
+
+                        self._notify(
+                            f"Error enviando orden: {exc}"
+                        )
+
+                    finally:
+                        self.queue.task_done()
+
+        except Exception as exc:
+
+            self._notify(
+                f"No se pudo conectar: {exc}"
+            )
+
+        finally:
+
+            self.connected.clear()
+            self.hub = None
+
+    def send_program(self, source):
+
+        if not self.connected.is_set():
+            self._notify(
+                "El Hub todavía no está conectado."
+            )
+            return
+
+        if self.loop is None or self.queue is None:
+            return
+
+        async def put():
+            await self.queue.put(source)
+
+        asyncio.run_coroutine_threadsafe(
+            put(),
+            self.loop
+        )
+
+    def close(self):
+        self.closing.set()
+
 
 # ============================================================
-# LECTURA DE SENSORES EN TIEMPO REAL
+# PROGRAMAS PARA EL HUB
 # ============================================================
 
-def actualizar_sensores():
-    global objetivo_detectado, es_color_negro, texto_color_mostrar, desea_avanzar
+def program_motor_run(port_name, power):
 
-    if not conexion_correcta:
-        etiqueta_distancia.config(text="Sin conexión")
-        etiqueta_color.config(text="Sin conexión")
-        ventana.after(500, actualizar_sensores)
-        return
+    power = max(-100, min(100, int(power)))
+    duty = power * 100
 
-    # --- 1. LECTURA DE DISTANCIA ---
-    try:
-        distancia_mm = sensor_distancia.get_distance()
+    return f"""
+import motor
+import runloop
+from hub import port
 
-        if distancia_mm is not None:
-            distancia_cm = distancia_mm / 10.0
-            etiqueta_distancia.config(text=f"{distancia_cm:.1f} cm")
+async def main():
 
-            # MODO AUTOMÁTICO
-            if automatico_activo and not disparando:
-                distancia_min = DISTANCIA_OBJETIVO - TOLERANCIA
-                distancia_max = DISTANCIA_OBJETIVO + TOLERANCIA
+    motor.set_duty_cycle(
+        port.{port_name},
+        {duty}
+    )
 
-                if distancia_min <= distancia_cm <= distancia_max:
-                    if not objetivo_detectado:
-                        objetivo_detectado = True
-                        etiqueta_estado.config(text="🎯 OBJETIVO DETECTADO")
-                        disparar_automatico()
-                else:
-                    objetivo_detectado = False
-                    if not disparando:
-                        etiqueta_estado.config(text="Esperando objetivo...")
+    while True:
+        await runloop.sleep_ms(100)
+
+runloop.run(main())
+"""
+
+
+def program_drive(speed_b, speed_f):
+
+    duty_b = max(-100, min(100, int(speed_b))) * 100
+    duty_f = max(-100, min(100, int(speed_f))) * 100
+
+    return f"""
+import motor
+import runloop
+from hub import port
+
+async def main():
+
+    motor.set_duty_cycle(
+        port.B,
+        {duty_b}
+    )
+
+    motor.set_duty_cycle(
+        port.F,
+        {duty_f}
+    )
+
+    while True:
+        await runloop.sleep_ms(100)
+
+runloop.run(main())
+"""
+
+
+def program_stop_ports(ports):
+
+    lines = [
+        "import motor",
+        "from hub import port"
+    ]
+
+    for port_name in ports:
+
+        lines.append(
+            f"motor.stop(port.{port_name})"
+        )
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# INTERFAZ GRAFICA
+# ============================================================
+
+class SpikeApp:
+
+    def __init__(self, root):
+
+        self.root = root
+
+        self.root.title(
+            "Control LEGO SPIKE PRIME - Bluetooth"
+        )
+
+        self.root.geometry("680x850")
+        self.root.resizable(True, True)
+
+        # Potencias
+        self.potencia_ruedas = tk.IntVar(value=30)
+        self.potencia_elevacion = tk.IntVar(value=30)
+        self.potencia_disparo = tk.IntVar(value=30)
+
+        # Estados
+        self.estado_bluetooth = tk.StringVar(
+            value="Iniciando Bluetooth..."
+        )
+
+        self.estado_movimiento = tk.StringVar(
+            value="Robot detenido"
+        )
+
+        self.estado_mecanismos = tk.StringVar(
+            value="Listo"
+        )
+
+        # Puertos activos
+        self.active_ports = None
+
+        # Bluetooth
+        self.bluetooth = SpikeBluetooth(
+            on_status=lambda msg: self.root.after(
+                0,
+                self.estado_bluetooth.set,
+                msg
+            )
+        )
+
+        self._build_gui()
+
+        # Soltar el boton detiene el motor activo
+        self.root.bind_all(
+            "<ButtonRelease-1>",
+            self._on_global_release,
+            add="+"
+        )
+
+        # Escape detiene todos los motores
+        self.root.bind(
+            "<Escape>",
+            lambda event: self.detener_todo()
+        )
+
+        self.root.protocol(
+            "WM_DELETE_WINDOW",
+            self.close
+        )
+
+        self.root.after(
+            250,
+            self.check_connection
+        )
+
+    # ========================================================
+    # CONSTRUCCION DE LA INTERFAZ
+    # ========================================================
+
+    def _build_gui(self):
+
+        tk.Label(
+            self.root,
+            text="LEGO SPIKE PRIME",
+            font=("Arial", 22, "bold")
+        ).pack(pady=8)
+
+        tk.Label(
+            self.root,
+            textvariable=self.estado_bluetooth,
+            font=("Arial", 10),
+            wraplength=600
+        ).pack(pady=5)
+
+        # ----------------------------------------------------
+        # SENSORES
+        # ----------------------------------------------------
+
+        frame_sensores = tk.LabelFrame(
+            self.root,
+            text="Sensores",
+            padx=10,
+            pady=8
+        )
+
+        frame_sensores.pack(
+            fill="x",
+            padx=15,
+            pady=7
+        )
+
+        tk.Label(
+            frame_sensores,
+            text="Distancia (D): pendiente de validar"
+        ).pack(anchor="w")
+
+        tk.Label(
+            frame_sensores,
+            text="Color (C): pendiente de validar"
+        ).pack(anchor="w")
+
+        # ----------------------------------------------------
+        # TRACCION
+        # ----------------------------------------------------
+
+        frame_drive = tk.LabelFrame(
+            self.root,
+            text="Traccion: B derecha / F izquierda",
+            padx=10,
+            pady=8
+        )
+
+        frame_drive.pack(
+            fill="x",
+            padx=15,
+            pady=7
+        )
+
+        tk.Scale(
+            frame_drive,
+            from_=0,
+            to=100,
+            orient="horizontal",
+            variable=self.potencia_ruedas,
+            label="Potencia (%)",
+            length=300
+        ).pack()
+
+        botones = tk.Frame(frame_drive)
+        botones.pack(pady=5)
+
+        self.create_hold_button(
+            botones,
+            "⬆ ADELANTE",
+            self.adelante,
+            ["B", "F"],
+            row=0,
+            column=1
+        )
+
+        self.create_hold_button(
+            botones,
+            "⬅ IZQUIERDA",
+            self.izquierda,
+            ["B", "F"],
+            row=1,
+            column=0
+        )
+
+        tk.Button(
+            botones,
+            text="■ DETENER",
+            width=13,
+            bg="#d9534f",
+            fg="white",
+            command=self.detener
+        ).grid(
+            row=1,
+            column=1,
+            padx=3,
+            pady=3
+        )
+
+        self.create_hold_button(
+            botones,
+            "DERECHA ➡",
+            self.derecha,
+            ["B", "F"],
+            row=1,
+            column=2
+        )
+
+        self.create_hold_button(
+            botones,
+            "⬇ ATRAS",
+            self.atras,
+            ["B", "F"],
+            row=2,
+            column=1
+        )
+
+        tk.Label(
+            frame_drive,
+            textvariable=self.estado_movimiento
+        ).pack(pady=3)
+
+        # ----------------------------------------------------
+        # ELEVACION
+        # ----------------------------------------------------
+
+        frame_elev = tk.LabelFrame(
+            self.root,
+            text="Elevacion - Motor A",
+            padx=10,
+            pady=8
+        )
+
+        frame_elev.pack(
+            fill="x",
+            padx=15,
+            pady=7
+        )
+
+        tk.Scale(
+            frame_elev,
+            from_=0,
+            to=100,
+            orient="horizontal",
+            variable=self.potencia_elevacion,
+            label="Potencia (%)",
+            length=300
+        ).pack()
+
+        self.create_hold_button(
+            frame_elev,
+            "⬆ SUBIR",
+            lambda: self.elevacion(1),
+            ["A"],
+            side="left"
+        )
+
+        self.create_hold_button(
+            frame_elev,
+            "⬇ BAJAR",
+            lambda: self.elevacion(-1),
+            ["A"],
+            side="left"
+        )
+
+        # ----------------------------------------------------
+        # CATAPULTA
+        # ----------------------------------------------------
+
+        frame_launcher = tk.LabelFrame(
+            self.root,
+            text="Catapulta - Motor E",
+            padx=10,
+            pady=8
+        )
+
+        frame_launcher.pack(
+            fill="x",
+            padx=15,
+            pady=7
+        )
+
+        tk.Scale(
+            frame_launcher,
+            from_=0,
+            to=100,
+            orient="horizontal",
+            variable=self.potencia_disparo,
+            label="Potencia (%)",
+            length=300
+        ).pack()
+
+        # Giro en el primer sentido
+        self.create_hold_button(
+            frame_launcher,
+            "🚀 GIRAR HACIA ADELANTE",
+            self.disparar_adelante,
+            ["E"]
+        )
+
+        # Giro en sentido contrario
+        self.create_hold_button(
+            frame_launcher,
+            "↩ GIRAR HACIA ATRAS",
+            self.disparar_atras,
+            ["E"]
+        )
+
+        tk.Button(
+            frame_launcher,
+            text="■ DETENER CATAPULTA",
+            bg="#d9534f",
+            fg="white",
+            command=self.detener_catapulta
+        ).pack(pady=5)
+
+        tk.Label(
+            frame_launcher,
+            textvariable=self.estado_mecanismos
+        ).pack(pady=3)
+
+        # ----------------------------------------------------
+        # DETENER TODO
+        # ----------------------------------------------------
+
+        tk.Button(
+            self.root,
+            text="DETENER TODOS LOS MOTORES",
+            bg="#a00000",
+            fg="white",
+            font=("Arial", 11, "bold"),
+            command=self.detener_todo
+        ).pack(pady=10)
+
+        tk.Label(
+            self.root,
+            text=(
+                "Prueba con las ruedas levantadas. "
+                "No fuerces los topes mecanicos ni uses "
+                "proyectiles durante las pruebas."
+            ),
+            fg="red",
+            wraplength=600
+        ).pack(pady=5)
+
+    # ========================================================
+    # BOTONES DE PRESION CONTINUA
+    # ========================================================
+
+    def create_hold_button(
+        self,
+        parent,
+        text,
+        action,
+        ports,
+        row=None,
+        column=None,
+        side=None
+    ):
+
+        button = tk.Button(
+            parent,
+            text=text,
+            width=24
+        )
+
+        if row is not None and column is not None:
+
+            button.grid(
+                row=row,
+                column=column,
+                padx=3,
+                pady=3
+            )
+
+        elif side is not None:
+
+            button.pack(
+                side=side,
+                padx=8,
+                pady=5
+            )
+
         else:
-            etiqueta_distancia.config(text="Fuera de rango")
 
-    except Exception as e:
-        etiqueta_distancia.config(text="Error lectura")
+            button.pack(pady=5)
 
-    # --- 2. LECTURA DE COLOR Y EVALUACIÓN DE NEGRO ---
-    if sensor_color is not None:
-        try:
-            val = None
-            if hasattr(sensor_color, 'get_color'):
-                val = sensor_color.get_color()
-            elif hasattr(sensor_color, 'get_color_name'):
-                val = sensor_color.get_color_name()
-            elif hasattr(sensor_color, 'color'):
-                val = sensor_color.color()
+        button.bind(
+            "<ButtonPress-1>",
+            lambda event: self.start_hold(
+                ports,
+                action
+            )
+        )
 
-            if val is not None:
-                texto_color_mostrar = str(val)
+        return button
 
-                if isinstance(val, (tuple, list)) and len(val) > 0:
-                    primer_valor = val[0]
-                    es_color_negro = (primer_valor <= UMBRAL_NEGRO)
-                elif isinstance(val, (int, float)):
-                    es_color_negro = (val <= UMBRAL_NEGRO)
-                else:
-                    es_color_negro = any(n in str(val).lower() for n in ["black", "negro", "0"])
+    def start_hold(self, ports, action):
 
-                if es_color_negro:
-                    etiqueta_color.config(text=f"Color detectado: NEGRO ({texto_color_mostrar})", fg="red")
-                else:
-                    etiqueta_color.config(text=f"Color detectado: NO NEGRO ({texto_color_mostrar})", fg="green")
-            else:
-                es_color_negro = False
-                texto_color_mostrar = "Sin datos"
-                etiqueta_color.config(text="Color: Ninguno / Sin detectar", fg="black")
+        self.active_ports = list(ports)
 
-        except Exception as e:
-            es_color_negro = False
-            etiqueta_color.config(text="Error leyendo sensor", fg="red")
-    else:
-        etiqueta_color.config(text=f"⚠️ Sin sensor en Puerto '{PUERTO_SENSOR_COLOR}'", fg="black")
+        action()
 
-    # --- CONTROL DE AVANCE EN TIEMPO REAL ---
-    if desea_avanzar:
-        if not es_color_negro:
-            # Continúa avanzando si NO es negro
-            potencia = potencia_ruedas.get()
-            motor_izq.start(potencia)
-            motor_der.start(-potencia)
-            etiqueta_movimiento.config(text="⬆️ Avanzando (Permitido: 'NO NEGRO')")
+    def _on_global_release(self, event):
+
+        if self.active_ports is not None:
+
+            ports = self.active_ports
+            self.active_ports = None
+
+            self.detener_puertos(ports)
+
+    # ========================================================
+    # MOVIMIENTO DEL ROBOT
+    # ========================================================
+
+    def drive(self, speed_b, speed_f, description):
+
+        self.bluetooth.send_program(
+            program_drive(
+                speed_b,
+                speed_f
+            )
+        )
+
+        self.estado_movimiento.set(description)
+
+    def adelante(self):
+
+        p = self.potencia_ruedas.get()
+
+        self.drive(
+            p,
+            -p,
+            "Avanzando"
+        )
+
+    def atras(self):
+
+        p = self.potencia_ruedas.get()
+
+        self.drive(
+            -p,
+            p,
+            "Retrocediendo"
+        )
+
+    def izquierda(self):
+
+        p = self.potencia_ruedas.get()
+
+        self.drive(
+            p,
+            p,
+            "Girando a la izquierda"
+        )
+
+    def derecha(self):
+
+        p = self.potencia_ruedas.get()
+
+        self.drive(
+            -p,
+            -p,
+            "Girando a la derecha"
+        )
+
+    def detener(self):
+
+        self.active_ports = None
+
+        self.detener_puertos(
+            ["B", "F"]
+        )
+
+        self.estado_movimiento.set(
+            "Robot detenido"
+        )
+
+    # ========================================================
+    # ELEVACION
+    # ========================================================
+
+    def elevacion(self, direction):
+
+        power = self.potencia_elevacion.get()
+
+        if power == 0:
+            return
+
+        power = abs(power) * direction
+
+        self.bluetooth.send_program(
+            program_motor_run(
+                "A",
+                power
+            )
+        )
+
+        if direction > 0:
+
+            self.estado_mecanismos.set(
+                "Elevacion subiendo..."
+            )
+
         else:
-            # Frena inmediatamente al detectar NEGRO
-            motor_izq.stop()
-            motor_der.stop()
-            etiqueta_movimiento.config(text=f"🛑 Detenido: Línea NEGRA detectada ({texto_color_mostrar})")
 
-    ventana.after(150, actualizar_sensores)
+            self.estado_mecanismos.set(
+                "Elevacion bajando..."
+            )
+
+    # ========================================================
+    # CATAPULTA - DOS SENTIDOS
+    # ========================================================
+
+    def disparar_adelante(self):
+
+        power = self.potencia_disparo.get()
+
+        if power == 0:
+            return
+
+        self.bluetooth.send_program(
+            program_motor_run(
+                "E",
+                abs(power)
+            )
+        )
+
+        self.estado_mecanismos.set(
+            "Catapulta girando hacia adelante..."
+        )
+
+    def disparar_atras(self):
+
+        power = self.potencia_disparo.get()
+
+        if power == 0:
+            return
+
+        self.bluetooth.send_program(
+            program_motor_run(
+                "E",
+                -abs(power)
+            )
+        )
+
+        self.estado_mecanismos.set(
+            "Catapulta girando hacia atras..."
+        )
+
+    # ========================================================
+    # DETENCION DE MOTORES
+    # ========================================================
+
+    def detener_puertos(self, ports):
+
+        self.bluetooth.send_program(
+            program_stop_ports(ports)
+        )
+
+        if "A" in ports or "E" in ports:
+
+            self.estado_mecanismos.set(
+                "Mecanismos detenidos."
+            )
+
+    def detener_mecanismos(self):
+
+        self.active_ports = None
+
+        self.detener_puertos(
+            ["A", "E"]
+        )
+
+    def detener_catapulta(self):
+
+        self.active_ports = None
+
+        self.detener_puertos(
+            ["E"]
+        )
+
+    def detener_todo(self):
+
+        self.active_ports = None
+
+        self.detener_puertos(
+            ["A", "B", "E", "F"]
+        )
+
+        self.estado_movimiento.set(
+            "Robot detenido"
+        )
+
+        self.estado_mecanismos.set(
+            "Todos los motores detenidos."
+        )
+
+    # ========================================================
+    # ESTADO Y CIERRE
+    # ========================================================
+
+    def check_connection(self):
+
+        if self.bluetooth.connected.is_set():
+
+            if self.estado_bluetooth.get().startswith(
+                "Iniciando"
+            ):
+
+                self.estado_bluetooth.set(
+                    "Bluetooth conectado."
+                )
+
+        elif self.bluetooth.ready.is_set():
+
+            if not self.bluetooth.connected.is_set():
+
+                self.estado_bluetooth.set(
+                    "No conectado. Revisa el Hub."
+                )
+
+        if self.root.winfo_exists():
+
+            self.root.after(
+                500,
+                self.check_connection
+            )
+
+    def close(self):
+
+        self.detener_todo()
+
+        self.root.after(
+            500,
+            self.finish_close
+        )
+
+    def finish_close(self):
+
+        self.bluetooth.close()
+        self.root.destroy()
+
 
 # ============================================================
-# INTERFAZ GRÁFICA (GUI)
+# INICIO
 # ============================================================
 
-titulo = tk.Label(ventana, text="🤖 LEGO SPIKE PRIME", font=("Arial", 24, "bold"))
-titulo.pack(pady=10)
+if __name__ == "__main__":
 
-etiqueta_modo = tk.Label(ventana, text="🕹️ MODO MANUAL", font=("Arial", 16, "bold"))
-etiqueta_modo.pack(pady=2)
+    ventana = tk.Tk()
 
-etiqueta_estado = tk.Label(ventana, text="Listo", font=("Arial", 12))
-etiqueta_estado.pack(pady=2)
+    app = SpikeApp(ventana)
 
-# SENSORES
-marco_sensor = tk.LabelFrame(ventana, text="📊 SENSORES EN TIEMPO REAL", font=("Arial", 12, "bold"), padx=15, pady=5)
-marco_sensor.pack(fill="x", padx=20, pady=5)
-
-etiqueta_distancia = tk.Label(marco_sensor, text="---", font=("Arial", 24, "bold"))
-etiqueta_distancia.pack()
-
-etiqueta_color = tk.Label(marco_sensor, text="Color: Detectando...", font=("Arial", 12, "bold"))
-etiqueta_color.pack(pady=2)
-
-etiqueta_objetivo = tk.Label(marco_sensor, text="Objetivo automático: 63,5 cm ± 1 cm", font=("Arial", 10))
-etiqueta_objetivo.pack()
-
-# MODO
-marco_modo = tk.LabelFrame(ventana, text="⚙️ MODO DE CONTROL", font=("Arial", 12, "bold"), padx=10, pady=5)
-marco_modo.pack(fill="x", padx=20, pady=5)
-
-boton_manual = tk.Button(marco_modo, text="🕹️ MODO MANUAL", font=("Arial", 11, "bold"), width=18, command=activar_manual)
-boton_manual.pack(side="left", padx=10, pady=5)
-
-boton_automatico = tk.Button(marco_modo, text="🤖 MODO AUTOMÁTICO", font=("Arial", 11, "bold"), width=18, command=activar_automatico)
-boton_automatico.pack(side="right", padx=10, pady=5)
-
-# MOVIMIENTO
-marco_movimiento = tk.LabelFrame(ventana, text="🚗 MOVIMIENTO", font=("Arial", 12, "bold"), padx=10, pady=5)
-marco_movimiento.pack(padx=20, pady=5)
-
-tk.Label(marco_movimiento, text="Potencia ruedas:", font=("Arial", 10)).grid(row=0, column=0, columnspan=3)
-slider_ruedas = tk.Scale(marco_movimiento, from_=0, to=100, orient="horizontal", length=250, variable=potencia_ruedas, command=actualizar_potencia_ruedas)
-slider_ruedas.grid(row=1, column=0, columnspan=3)
-
-etiqueta_potencia_ruedas = tk.Label(marco_movimiento, text="50%", font=("Arial", 10, "bold"))
-etiqueta_potencia_ruedas.grid(row=2, column=0, columnspan=3)
-
-tk.Button(marco_movimiento, text="⬆️", font=("Arial", 14, "bold"), width=5, command=adelante).grid(row=3, column=1, padx=2, pady=2)
-tk.Button(marco_movimiento, text="⬅️", font=("Arial", 14, "bold"), width=5, command=izquierda).grid(row=4, column=0, padx=2, pady=2)
-tk.Button(marco_movimiento, text="🛑", font=("Arial", 14, "bold"), width=5, command=detener_robot).grid(row=4, column=1, padx=2, pady=2)
-tk.Button(marco_movimiento, text="➡️", font=("Arial", 14, "bold"), width=5, command=derecha).grid(row=4, column=2, padx=2, pady=2)
-tk.Button(marco_movimiento, text="⬇️", font=("Arial", 14, "bold"), width=5, command=atras).grid(row=5, column=1, padx=2, pady=2)
-
-etiqueta_movimiento = tk.Label(marco_movimiento, text="🛑 Robot detenido", font=("Arial", 10))
-etiqueta_movimiento.grid(row=6, column=0, columnspan=3, pady=2)
-
-# CATAPULTA
-marco_catapulta = tk.LabelFrame(ventana, text="🚀 CATAPULTA - MOTOR E", font=("Arial", 12, "bold"), padx=10, pady=5)
-marco_catapulta.pack(fill="x", padx=20, pady=5)
-
-slider_catapulta = tk.Scale(marco_catapulta, from_=0, to=100, orient="horizontal", length=250, variable=potencia_catapulta, command=actualizar_potencia_catapulta)
-slider_catapulta.pack()
-
-etiqueta_potencia_catapulta = tk.Label(marco_catapulta, text="70%", font=("Arial", 10, "bold"))
-etiqueta_potencia_catapulta.pack()
-
-marco_botones_catapulta = tk.Frame(marco_catapulta)
-marco_botones_catapulta.pack(pady=5)
-
-tk.Button(marco_botones_catapulta, text="⬆️ SUBIR", font=("Arial", 10, "bold"), width=10, command=catapulta_arriba).pack(side="left", padx=3)
-tk.Button(marco_botones_catapulta, text="🛑 STOP", font=("Arial", 10, "bold"), width=10, command=detener_catapulta).pack(side="left", padx=3)
-tk.Button(marco_botones_catapulta, text="⬇️ BAJAR", font=("Arial", 10, "bold"), width=10, command=catapulta_abajo).pack(side="left", padx=3)
-
-etiqueta_estado_catapulta = tk.Label(marco_catapulta, text="Lista para control manual", font=("Arial", 10))
-etiqueta_estado_catapulta.pack(pady=2)
-
-# CERRAR PROGRAMA
-def cerrar_programa():
-    global automatico_activo, disparando
-    automatico_activo = False
-    disparando = False
-    if conexion_correcta:
-        try:
-            motor_izq.stop()
-            motor_der.stop()
-            motor_catapulta.stop()
-            hub.disconnect()
-        except Exception as e:
-            print("Error al cerrar conexión:", e)
-    ventana.destroy()
-
-ventana.protocol("WM_DELETE_WINDOW", cerrar_programa)
-
-# Iniciar procesos
-actualizar_sensores()
-ventana.mainloop()
+    ventana.mainloop()

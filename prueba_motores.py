@@ -20,7 +20,7 @@ motor_b = spremote.Motor(hub, "B", speed=20)
 print("Motores encontrados.")
 
 print("Motor A girando...")
-motor_a.start(speed=20)
+motor_a.start(speed=-20)
 
 time.sleep(2)
 
