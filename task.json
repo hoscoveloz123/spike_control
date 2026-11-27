@@ -1,0 +1,11 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Run Pybricks on SPIKE MARK1",
+      "type": "shell",
+      "command": "pybricksdev run ble --name \"SPIKE MARK1\" \"${file}\"",
+      "problemMatcher": []
+    }
+  ]
+}

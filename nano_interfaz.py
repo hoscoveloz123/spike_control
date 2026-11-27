@@ -1,4 +1,3 @@
-
 import asyncio
 import threading
 import tkinter as tk
@@ -13,10 +12,33 @@ MAC_HUB = "74:A5:8C:07:93:96"
 NOMBRE_HUB = "SPIKE MARK1"
 SLOT = 19
 
-# B = Traccion derecha
-# F = Traccion izquierda
-# E = Catapulta
-# A = Elevacion (pendiente de confirmar)
+# Puertos confirmados
+MOTOR_DERECHO = "B"
+MOTOR_IZQUIERDO = "F"
+MOTOR_CATAPULTA = "E"
+MOTOR_TENSION = "A"
+SENSOR_COLOR = "C"
+SENSOR_DISTANCIA = "D"
+
+# ============================================================
+# CONFIGURACION DEL MODO AUTONOMO (PD CONTINUO)
+# ============================================================
+
+DISTANCIA_OBJETIVO_MM = 300
+
+# Valores de duty cycle: 10000 = 100 %
+POTENCIA_CATAPULTA_AUTO = 10000  # 100 % de potencia
+TIEMPO_DISPARO_MS = 10000
+
+# Parámetros PD adaptados a escala duty cycle (-10000 a 10000)
+UMBRAL_REFLEXION = 21.7
+KP_PD = 120.0
+KD_PD = 250.0
+VEL_RECTA_AUTO = 4500
+VEL_CURVA_AUTO = 2200
+FACTOR_VELOCIDAD_PD = 140.0
+LIMITE_GIRO_INICIAL_PD = 1600
+TIEMPO_GIRO_INICIAL_MS = 400
 
 
 # ============================================================
@@ -24,174 +46,109 @@ SLOT = 19
 # ============================================================
 
 class SpikeBluetooth:
+    """Mantiene BLE en un hilo y envía programas mediante una cola."""
 
     def __init__(self, on_status=None):
-
         self.on_status = on_status
         self.loop = None
         self.hub = None
+        self.queue = None
 
         self.connected = threading.Event()
         self.ready = threading.Event()
         self.closing = threading.Event()
 
-        self.queue = None
-
         self.thread = threading.Thread(
             target=self._thread_main,
             daemon=True
         )
-
         self.thread.start()
 
     def _notify(self, message):
-
         print(message)
-
         if self.on_status:
             self.on_status(message)
 
     def _thread_main(self):
-
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
 
         try:
-            self.loop.run_until_complete(
-                self._session()
-            )
-
+            self.loop.run_until_complete(self._session())
         except Exception as exc:
-            self._notify(
-                f"Error Bluetooth: {exc}"
-            )
-
+            self._notify(f"Error en el hilo Bluetooth: {exc}")
         finally:
             self.connected.clear()
             self.ready.set()
-            self.loop.close()
+            if self.loop and not self.loop.is_closed():
+                self.loop.close()
 
     async def _session(self):
-
-        self._notify(
-            f"Buscando {NOMBRE_HUB} por Bluetooth..."
-        )
+        self._notify(f"Buscando {NOMBRE_HUB} por Bluetooth...")
 
         try:
-
             async with await connect(
                 address=MAC_HUB
             ) as hub:
-
                 self.hub = hub
                 self.queue = asyncio.Queue()
 
                 name = await hub.get_name()
-
                 self.connected.set()
+                self.ready.set()
 
                 self._notify(
                     f"Conectado a {name} | "
                     f"Firmware: {hub.info.firmware_version}"
                 )
 
-                self.ready.set()
-
                 while not self.closing.is_set():
-
                     try:
                         source = await asyncio.wait_for(
                             self.queue.get(),
                             timeout=0.2
                         )
-
                     except asyncio.TimeoutError:
                         continue
 
                     try:
-
-                        await hub.run(
-                            source,
-                            slot=SLOT
-                        )
-
-                        self._notify(
-                            "Orden enviada al Hub."
-                        )
-
+                        await hub.run(source, slot=SLOT)
+                        self._notify("Orden enviada al Hub.")
                     except Exception as exc:
-
-                        self._notify(
-                            f"Error enviando orden: {exc}"
-                        )
-
+                        self._notify(f"Error enviando orden: {exc}")
                     finally:
                         self.queue.task_done()
 
         except Exception as exc:
-
-            self._notify(
-                f"No se pudo conectar: {exc}"
-            )
-
+            self._notify(f"No se pudo conectar al Hub: {exc}")
         finally:
-
             self.connected.clear()
             self.hub = None
 
     def send_program(self, source):
-
         if not self.connected.is_set():
-            self._notify(
-                "El Hub todavía no está conectado."
-            )
+            self._notify("El Hub todavía no está conectado.")
             return
 
-        if self.loop is None or self.queue is None:
+        if self.loop is None or self.queue is None or self.loop.is_closed():
+            self._notify("La comunicación Bluetooth no está lista.")
             return
 
         async def put():
             await self.queue.put(source)
 
-        asyncio.run_coroutine_threadsafe(
-            put(),
-            self.loop
-        )
+        asyncio.run_coroutine_threadsafe(put(), self.loop)
 
     def close(self):
         self.closing.set()
 
 
 # ============================================================
-# PROGRAMAS PARA EL HUB
+# PROGRAMAS MANUALES QUE SE EJECUTAN EN EL HUB
 # ============================================================
 
-def program_motor_run(port_name, power):
-
-    power = max(-100, min(100, int(power)))
-    duty = power * 100
-
-    return f"""
-import motor
-import runloop
-from hub import port
-
-async def main():
-
-    motor.set_duty_cycle(
-        port.{port_name},
-        {duty}
-    )
-
-    while True:
-        await runloop.sleep_ms(100)
-
-runloop.run(main())
-"""
-
-
 def program_drive(speed_b, speed_f):
-
+    """Recibe potencias en porcentaje y las convierte a duty cycle."""
     duty_b = max(-100, min(100, int(speed_b))) * 100
     duty_f = max(-100, min(100, int(speed_f))) * 100
 
@@ -201,17 +158,29 @@ import runloop
 from hub import port
 
 async def main():
+    motor.set_duty_cycle(port.B, {duty_b})
+    motor.set_duty_cycle(port.F, {duty_f})
 
-    motor.set_duty_cycle(
-        port.B,
-        {duty_b}
-    )
+    # Mantener el programa activo mientras el boton siga pulsado.
+    while True:
+        await runloop.sleep_ms(100)
 
-    motor.set_duty_cycle(
-        port.F,
-        {duty_f}
-    )
+runloop.run(main())
+"""
 
+
+def program_motor_run(port_name, power):
+    power = max(-100, min(100, int(power))) * 100
+
+    return f"""
+import motor
+import runloop
+from hub import port
+
+async def main():
+    motor.set_duty_cycle(port.{port_name}, {power})
+
+    # Mantener el motor activo hasta recibir el programa de parada.
     while True:
         await runloop.sleep_ms(100)
 
@@ -220,643 +189,571 @@ runloop.run(main())
 
 
 def program_stop_ports(ports):
-
-    lines = [
-        "import motor",
-        "from hub import port"
-    ]
-
+    lines = ["import motor", "from hub import port"]
     for port_name in ports:
-
-        lines.append(
-            f"motor.stop(port.{port_name})"
-        )
-
+        lines.append(f"motor.stop(port.{port_name})")
     return "\n".join(lines)
 
 
 # ============================================================
-# INTERFAZ GRAFICA
+# PROGRAMA AUTONOMO (CONTROL PD ADAPTADO A SPIKE PRIME)
+# ============================================================
+
+PROGRAMA_AUTONOMO = f"""
+import motor
+import color_sensor
+import distance_sensor
+import color
+import runloop
+import time
+from hub import port
+
+PUERTO_DERECHO = port.{MOTOR_DERECHO}
+PUERTO_IZQUIERDO = port.{MOTOR_IZQUIERDO}
+PUERTO_CATAPULTA = port.{MOTOR_CATAPULTA}
+PUERTO_TENSION = port.{MOTOR_TENSION}
+PUERTO_COLOR = port.{SENSOR_COLOR}
+PUERTO_DISTANCIA = port.{SENSOR_DISTANCIA}
+
+DISTANCIA_OBJETIVO = {DISTANCIA_OBJETIVO_MM}
+POTENCIA_CATAPULTA = {POTENCIA_CATAPULTA_AUTO}
+TIEMPO_DISPARO = {TIEMPO_DISPARO_MS}
+
+UMBRAL = {UMBRAL_REFLEXION}
+KP = {KP_PD}
+KD = {KD_PD}
+VEL_RECTA = {VEL_RECTA_AUTO}
+VEL_CURVA = {VEL_CURVA_AUTO}
+FACTOR_VELOCIDAD = {FACTOR_VELOCIDAD_PD}
+LIMITE_GIRO_INICIAL = {LIMITE_GIRO_INICIAL_PD}
+TIEMPO_GIRO_INICIAL = {TIEMPO_GIRO_INICIAL_MS}
+
+
+def detener_ruedas():
+    motor.stop(PUERTO_DERECHO)
+    motor.stop(PUERTO_IZQUIERDO)
+
+
+def conducir_pd(velocidad, giro):
+    # En este chasis: avance recto = +B y -F.
+    pot_der = velocidad - giro
+    pot_izq = -(velocidad + giro)
+
+    pot_der = max(-10000, min(10000, int(pot_der)))
+    pot_izq = max(-10000, min(10000, int(pot_izq)))
+
+    motor.set_duty_cycle(PUERTO_DERECHO, pot_der)
+    motor.set_duty_cycle(PUERTO_IZQUIERDO, pot_izq)
+
+
+async def comprobar_objetivo():
+    distancia = distance_sensor.distance(PUERTO_DISTANCIA)
+
+    if 0 <= distancia <= DISTANCIA_OBJETIVO:
+        detener_ruedas()
+        motor.set_duty_cycle(PUERTO_CATAPULTA, POTENCIA_CATAPULTA)
+        await runloop.sleep_ms(TIEMPO_DISPARO)
+        motor.stop(PUERTO_CATAPULTA)
+        detener_ruedas()
+        return True
+
+    return False
+
+
+async def main():
+    error_anterior = 0.0
+    derivada = 0.0
+    inicio_ms = time.ticks_ms()
+
+    while True:
+        # Frena al detectar rojo o magenta en el puerto C
+        if color_sensor.color(PUERTO_COLOR) in (color.RED, color.MAGENTA):
+            detener_ruedas()
+            break
+
+        # Revisa si hay objetivo dentro del rango en el puerto D
+        if await comprobar_objetivo():
+            break
+
+        # Lectura continua en tiempo real de reflexión (0-100) en puerto C
+        luz = float(color_sensor.reflection(PUERTO_COLOR))
+        error = luz - UMBRAL
+
+        cambio_instantaneo = error - error_anterior
+        derivada = (0.6 * derivada) + (0.4 * cambio_instantaneo)
+        error_anterior = error
+
+        giro = (error * KP) + (derivada * KD)
+
+        # Limita el giro en los primeros 400 ms para salir estable
+        if time.ticks_diff(time.ticks_ms(), inicio_ms) < TIEMPO_GIRO_INICIAL:
+            giro = max(-LIMITE_GIRO_INICIAL, min(LIMITE_GIRO_INICIAL, giro))
+
+        velocidad = VEL_RECTA - (abs(error) * FACTOR_VELOCIDAD)
+        velocidad = max(VEL_CURVA, velocidad)
+
+        conducir_pd(velocidad, giro)
+        await runloop.sleep_ms(10)
+
+    motor.stop(PUERTO_DERECHO)
+    motor.stop(PUERTO_IZQUIERDO)
+    motor.stop(PUERTO_CATAPULTA)
+    motor.stop(PUERTO_TENSION)
+
+
+runloop.run(main())
+"""
+
+
+# ============================================================
+# INTERFAZ TKINTER
 # ============================================================
 
 class SpikeApp:
 
     def __init__(self, root):
-
         self.root = root
+        self.modo = "MANUAL"
+        self.active_ports = None
+        self.closing = False
 
-        self.root.title(
-            "Control LEGO SPIKE PRIME - Bluetooth"
-        )
+        self.potencia_ruedas = tk.IntVar(value=50)
+        self.potencia_catapulta = tk.IntVar(value=100)
+        self.potencia_tension = tk.IntVar(value=50)
 
-        self.root.geometry("680x850")
-        self.root.resizable(True, True)
-
-        # Potencias
-        self.potencia_ruedas = tk.IntVar(value=30)
-        self.potencia_elevacion = tk.IntVar(value=30)
-        self.potencia_disparo = tk.IntVar(value=30)
-
-        # Estados
         self.estado_bluetooth = tk.StringVar(
             value="Iniciando Bluetooth..."
         )
+        self.estado_modo = tk.StringVar(value="MODO MANUAL")
+        self.estado_robot = tk.StringVar(value="Esperando conexión...")
 
-        self.estado_movimiento = tk.StringVar(
-            value="Robot detenido"
-        )
-
-        self.estado_mecanismos = tk.StringVar(
-            value="Listo"
-        )
-
-        # Puertos activos
-        self.active_ports = None
-
-        # Bluetooth
         self.bluetooth = SpikeBluetooth(
             on_status=lambda msg: self.root.after(
-                0,
-                self.estado_bluetooth.set,
-                msg
+                0, self._actualizar_estado_bluetooth, msg
             )
         )
 
+        self.root.title("LEGO SPIKE PRIME - Control Bluetooth")
+        self.root.geometry("700x980")
+        self.root.resizable(True, True)
+
         self._build_gui()
 
-        # Soltar el boton detiene el motor activo
+        # Soltar el botón detiene el motor incluso si el puntero
+        # termina fuera del botón.
         self.root.bind_all(
             "<ButtonRelease-1>",
             self._on_global_release,
             add="+"
         )
+        self.root.bind("<Escape>", lambda event: self.detener_todo())
+        self.root.protocol("WM_DELETE_WINDOW", self.close)
 
-        # Escape detiene todos los motores
-        self.root.bind(
-            "<Escape>",
-            lambda event: self.detener_todo()
-        )
+        self.root.after(300, self.check_connection)
 
-        self.root.protocol(
-            "WM_DELETE_WINDOW",
-            self.close
-        )
-
-        self.root.after(
-            250,
-            self.check_connection
-        )
-
-    # ========================================================
-    # CONSTRUCCION DE LA INTERFAZ
-    # ========================================================
+    def _actualizar_estado_bluetooth(self, message):
+        if not self.closing:
+            self.estado_bluetooth.set(message)
 
     def _build_gui(self):
-
         tk.Label(
             self.root,
             text="LEGO SPIKE PRIME",
-            font=("Arial", 22, "bold")
+            font=("Arial", 23, "bold")
         ).pack(pady=8)
 
         tk.Label(
             self.root,
             textvariable=self.estado_bluetooth,
-            font=("Arial", 10),
-            wraplength=600
-        ).pack(pady=5)
+            wraplength=630
+        ).pack(pady=4)
 
-        # ----------------------------------------------------
-        # SENSORES
-        # ----------------------------------------------------
-
-        frame_sensores = tk.LabelFrame(
+        tk.Label(
             self.root,
-            text="Sensores",
-            padx=10,
-            pady=8
-        )
+            textvariable=self.estado_modo,
+            font=("Arial", 16, "bold"),
+            fg="blue"
+        ).pack(pady=6)
 
-        frame_sensores.pack(
-            fill="x",
-            padx=15,
-            pady=7
+        # Selección de modo
+        frame_modos = tk.LabelFrame(
+            self.root, text="MODOS DE FUNCIONAMIENTO",
+            padx=10, pady=10
         )
+        frame_modos.pack(fill="x", padx=15, pady=7)
+
+        tk.Button(
+            frame_modos,
+            text="MODO MANUAL",
+            width=20,
+            height=2,
+            command=self.activar_manual
+        ).pack(side="left", padx=8)
+
+        tk.Button(
+            frame_modos,
+            text="MODO AUTONOMO",
+            width=20,
+            height=2,
+            bg="#2e8b57",
+            fg="white",
+            command=self.activar_automatico
+        ).pack(side="right", padx=8)
+
+        # Sensores
+        frame_sensores = tk.LabelFrame(
+            self.root, text="SENSORES", padx=10, pady=8
+        )
+        frame_sensores.pack(fill="x", padx=15, pady=6)
 
         tk.Label(
             frame_sensores,
-            text="Distancia (D): pendiente de validar"
+            text="Sensor de color: puerto C"
         ).pack(anchor="w")
-
         tk.Label(
             frame_sensores,
-            text="Color (C): pendiente de validar"
+            text="Sensor de distancia: puerto D"
+        ).pack(anchor="w")
+        tk.Label(
+            frame_sensores,
+            text=f"Detección de objetivo: {DISTANCIA_OBJETIVO_MM} mm o menos"
         ).pack(anchor="w")
 
-        # ----------------------------------------------------
-        # TRACCION
-        # ----------------------------------------------------
-
+        # Tracción manual
         frame_drive = tk.LabelFrame(
             self.root,
-            text="Traccion: B derecha / F izquierda",
-            padx=10,
-            pady=8
+            text="TRACCION MANUAL - B derecha / F izquierda",
+            padx=10, pady=8
         )
-
-        frame_drive.pack(
-            fill="x",
-            padx=15,
-            pady=7
-        )
+        frame_drive.pack(fill="x", padx=15, pady=7)
 
         tk.Scale(
             frame_drive,
-            from_=0,
+            from_=10,
             to=100,
             orient="horizontal",
             variable=self.potencia_ruedas,
-            label="Potencia (%)",
-            length=300
+            label="Potencia de las ruedas (%)",
+            length=380
         ).pack()
 
-        botones = tk.Frame(frame_drive)
-        botones.pack(pady=5)
+        controles = tk.Frame(frame_drive)
+        controles.pack(pady=5)
 
-        self.create_hold_button(
-            botones,
-            "⬆ ADELANTE",
-            self.adelante,
-            ["B", "F"],
-            row=0,
-            column=1
+        self._create_hold_button(
+            controles, "⬆ ADELANTE", self.adelante,
+            ["B", "F"], row=0, column=1
+        )
+        self._create_hold_button(
+            controles, "⬅ IZQUIERDA", self.izquierda,
+            ["B", "F"], row=1, column=0
+        )
+        self._create_hold_button(
+            controles, "DERECHA ➡", self.derecha,
+            ["B", "F"], row=1, column=2
+        )
+        self._create_hold_button(
+            controles, "⬇ ATRAS", self.atras,
+            ["B", "F"], row=2, column=1
         )
 
-        self.create_hold_button(
-            botones,
-            "⬅ IZQUIERDA",
-            self.izquierda,
-            ["B", "F"],
-            row=1,
-            column=0
-        )
-
-        tk.Button(
-            botones,
-            text="■ DETENER",
-            width=13,
-            bg="#d9534f",
-            fg="white",
-            command=self.detener
-        ).grid(
-            row=1,
-            column=1,
-            padx=3,
-            pady=3
-        )
-
-        self.create_hold_button(
-            botones,
-            "DERECHA ➡",
-            self.derecha,
-            ["B", "F"],
-            row=1,
-            column=2
-        )
-
-        self.create_hold_button(
-            botones,
-            "⬇ ATRAS",
-            self.atras,
-            ["B", "F"],
-            row=2,
-            column=1
-        )
-
-        tk.Label(
-            frame_drive,
-            textvariable=self.estado_movimiento
-        ).pack(pady=3)
-
-        # ----------------------------------------------------
-        # ELEVACION
-        # ----------------------------------------------------
-
-        frame_elev = tk.LabelFrame(
+        # Catapulta manual
+        frame_catapulta = tk.LabelFrame(
             self.root,
-            text="Elevacion - Motor A",
-            padx=10,
-            pady=8
+            text="CATAPULTA MANUAL - MOTOR E",
+            padx=10, pady=8
         )
-
-        frame_elev.pack(
-            fill="x",
-            padx=15,
-            pady=7
-        )
+        frame_catapulta.pack(fill="x", padx=15, pady=7)
 
         tk.Scale(
-            frame_elev,
-            from_=0,
+            frame_catapulta,
+            from_=10,
             to=100,
             orient="horizontal",
-            variable=self.potencia_elevacion,
-            label="Potencia (%)",
-            length=300
+            variable=self.potencia_catapulta,
+            label="Potencia de la catapulta (%)",
+            length=380
         ).pack()
 
-        self.create_hold_button(
-            frame_elev,
-            "⬆ SUBIR",
-            lambda: self.elevacion(1),
-            ["A"],
+        botones_catapulta = tk.Frame(frame_catapulta)
+        botones_catapulta.pack(pady=6)
+
+        self._create_hold_button(
+            botones_catapulta,
+            "GIRAR ADELANTE",
+            self.catapulta_adelante,
+            ["E"],
+            side="left"
+        )
+        self._create_hold_button(
+            botones_catapulta,
+            "GIRAR ATRAS",
+            self.catapulta_atras,
+            ["E"],
             side="left"
         )
 
-        self.create_hold_button(
-            frame_elev,
-            "⬇ BAJAR",
-            lambda: self.elevacion(-1),
-            ["A"],
+        # Control manual de tension - motor A
+        frame_tension = tk.LabelFrame(
+            self.root,
+            text="AJUSTE DE TENSION - MOTOR A",
+            padx=10, pady=8
+        )
+        frame_tension.pack(fill="x", padx=15, pady=7)
+
+        tk.Scale(
+            frame_tension,
+            from_=10,
+            to=100,
+            orient="horizontal",
+            variable=self.potencia_tension,
+            label="Potencia para ajustar la tension (%)",
+            length=380
+        ).pack()
+
+        botones_tension = tk.Frame(frame_tension)
+        botones_tension.pack(pady=6)
+
+        self._create_hold_button(
+            botones_tension,
+            "AUMENTAR TENSION",
+            self.aumentar_tension,
+            [MOTOR_TENSION],
+            side="left"
+        )
+        self._create_hold_button(
+            botones_tension,
+            "DISMINUIR TENSION",
+            self.disminuir_tension,
+            [MOTOR_TENSION],
             side="left"
         )
 
-        # ----------------------------------------------------
-        # CATAPULTA
-        # ----------------------------------------------------
-
-        frame_launcher = tk.LabelFrame(
-            self.root,
-            text="Catapulta - Motor E",
-            padx=10,
-            pady=8
-        )
-
-        frame_launcher.pack(
-            fill="x",
-            padx=15,
-            pady=7
-        )
-
-        tk.Scale(
-            frame_launcher,
-            from_=0,
-            to=100,
-            orient="horizontal",
-            variable=self.potencia_disparo,
-            label="Potencia (%)",
-            length=300
-        ).pack()
-
-        # Giro en el primer sentido
-        self.create_hold_button(
-            frame_launcher,
-            "🚀 GIRAR HACIA ADELANTE",
-            self.disparar_adelante,
-            ["E"]
-        )
-
-        # Giro en sentido contrario
-        self.create_hold_button(
-            frame_launcher,
-            "↩ GIRAR HACIA ATRAS",
-            self.disparar_atras,
-            ["E"]
-        )
-
-        tk.Button(
-            frame_launcher,
-            text="■ DETENER CATAPULTA",
-            bg="#d9534f",
-            fg="white",
-            command=self.detener_catapulta
-        ).pack(pady=5)
-
-        tk.Label(
-            frame_launcher,
-            textvariable=self.estado_mecanismos
-        ).pack(pady=3)
-
-        # ----------------------------------------------------
-        # DETENER TODO
-        # ----------------------------------------------------
-
+        # Parada general y estado
         tk.Button(
             self.root,
-            text="DETENER TODOS LOS MOTORES",
-            bg="#a00000",
+            text="PARADA DE EMERGENCIA",
+            font=("Arial", 14, "bold"),
+            bg="red",
             fg="white",
-            font=("Arial", 11, "bold"),
+            height=2,
             command=self.detener_todo
-        ).pack(pady=10)
+        ).pack(fill="x", padx=25, pady=12)
+
+        tk.Label(
+            self.root,
+            textvariable=self.estado_robot,
+            font=("Arial", 10),
+            wraplength=620
+        ).pack(pady=4)
 
         tk.Label(
             self.root,
             text=(
-                "Prueba con las ruedas levantadas. "
-                "No fuerces los topes mecanicos ni uses "
-                "proyectiles durante las pruebas."
+                "Los controles manuales funcionan mientras mantienes "
+                "pulsado el botón. Suéltalo para detener el motor. "
+                "Prueba sin proyectiles y sin forzar los topes mecánicos."
             ),
             fg="red",
-            wraplength=600
-        ).pack(pady=5)
+            wraplength=620
+        ).pack(pady=8)
 
     # ========================================================
-    # BOTONES DE PRESION CONTINUA
+    # BOTONES DE PULSACION CONTINUA
     # ========================================================
 
-    def create_hold_button(
-        self,
-        parent,
-        text,
-        action,
-        ports,
-        row=None,
-        column=None,
-        side=None
+    def _create_hold_button(
+        self, parent, text, action, ports,
+        row=None, column=None, side=None
     ):
-
-        button = tk.Button(
-            parent,
-            text=text,
-            width=24
-        )
-
-        if row is not None and column is not None:
-
-            button.grid(
-                row=row,
-                column=column,
-                padx=3,
-                pady=3
-            )
-
-        elif side is not None:
-
-            button.pack(
-                side=side,
-                padx=8,
-                pady=5
-            )
-
-        else:
-
-            button.pack(pady=5)
+        button = tk.Button(parent, text=text, width=17, height=2)
 
         button.bind(
             "<ButtonPress-1>",
-            lambda event: self.start_hold(
-                ports,
-                action
-            )
+            lambda event: self._start_hold(ports, action)
         )
+
+        if row is not None and column is not None:
+            button.grid(row=row, column=column, padx=4, pady=4)
+        elif side is not None:
+            button.pack(side=side, padx=5, pady=4)
+        else:
+            button.pack(pady=4)
 
         return button
 
-    def start_hold(self, ports, action):
+    def _start_hold(self, ports, action):
+        if self.modo != "MANUAL":
+            self.estado_robot.set(
+                "Activa el modo manual para utilizar los controles."
+            )
+            return
 
         self.active_ports = list(ports)
-
         action()
 
     def _on_global_release(self, event):
-
         if self.active_ports is not None:
-
             ports = self.active_ports
             self.active_ports = None
-
             self.detener_puertos(ports)
 
     # ========================================================
-    # MOVIMIENTO DEL ROBOT
+    # CAMBIO DE MODO
     # ========================================================
 
-    def drive(self, speed_b, speed_f, description):
-
+    def activar_manual(self):
+        self.active_ports = None
+        self.modo = "MANUAL"
         self.bluetooth.send_program(
-            program_drive(
-                speed_b,
-                speed_f
-            )
+            program_stop_ports(["A", "B", "F", "E"])
+        )
+        self.estado_modo.set("MODO MANUAL")
+        self.estado_robot.set("Control manual habilitado.")
+
+    def activar_automatico(self):
+        self.active_ports = None
+        self.modo = "AUTONOMO"
+
+        # Primero se detienen los motores y después se inicia
+        # el programa autónomo en el mismo slot del Hub.
+        self.bluetooth.send_program(
+            program_stop_ports(["A", "B", "F", "E"])
+        )
+        self.bluetooth.send_program(PROGRAMA_AUTONOMO)
+
+        self.estado_modo.set("MODO AUTONOMO")
+        self.estado_robot.set(
+            "Siguiendo línea con PD y buscando objetivo..."
         )
 
-        self.estado_movimiento.set(description)
+    # ========================================================
+    # MOVIMIENTO MANUAL DE LAS RUEDAS
+    # ========================================================
+
+    def _drive(self, speed_b, speed_f, description):
+        if self.modo != "MANUAL":
+            return
+
+        self.bluetooth.send_program(
+            program_drive(speed_b, speed_f)
+        )
+        self.estado_robot.set(description)
 
     def adelante(self):
-
         p = self.potencia_ruedas.get()
-
-        self.drive(
-            p,
-            -p,
-            "Avanzando"
-        )
+        self._drive(p, -p, "Avanzando...")
 
     def atras(self):
-
         p = self.potencia_ruedas.get()
-
-        self.drive(
-            -p,
-            p,
-            "Retrocediendo"
-        )
+        self._drive(-p, p, "Retrocediendo...")
 
     def izquierda(self):
-
         p = self.potencia_ruedas.get()
-
-        self.drive(
-            p,
-            p,
-            "Girando a la izquierda"
-        )
+        self._drive(p, p, "Girando a la izquierda...")
 
     def derecha(self):
-
         p = self.potencia_ruedas.get()
-
-        self.drive(
-            -p,
-            -p,
-            "Girando a la derecha"
-        )
-
-    def detener(self):
-
-        self.active_ports = None
-
-        self.detener_puertos(
-            ["B", "F"]
-        )
-
-        self.estado_movimiento.set(
-            "Robot detenido"
-        )
+        self._drive(-p, -p, "Girando a la derecha...")
 
     # ========================================================
-    # ELEVACION
+    # CATAPULTA MANUAL
     # ========================================================
 
-    def elevacion(self, direction):
-
-        power = self.potencia_elevacion.get()
-
-        if power == 0:
+    def catapulta_adelante(self):
+        if self.modo != "MANUAL":
             return
-
-        power = abs(power) * direction
-
+        potencia = self.potencia_catapulta.get()
         self.bluetooth.send_program(
-            program_motor_run(
-                "A",
-                power
-            )
+            program_motor_run("E", potencia)
+        )
+        self.estado_robot.set(
+            f"Catapulta girando hacia adelante al {potencia} %."
         )
 
-        if direction > 0:
-
-            self.estado_mecanismos.set(
-                "Elevacion subiendo..."
-            )
-
-        else:
-
-            self.estado_mecanismos.set(
-                "Elevacion bajando..."
-            )
-
-    # ========================================================
-    # CATAPULTA - DOS SENTIDOS
-    # ========================================================
-
-    def disparar_adelante(self):
-
-        power = self.potencia_disparo.get()
-
-        if power == 0:
+    def catapulta_atras(self):
+        if self.modo != "MANUAL":
             return
-
+        potencia = self.potencia_catapulta.get()
         self.bluetooth.send_program(
-            program_motor_run(
-                "E",
-                abs(power)
-            )
+            program_motor_run("E", -potencia)
         )
-
-        self.estado_mecanismos.set(
-            "Catapulta girando hacia adelante..."
-        )
-
-    def disparar_atras(self):
-
-        power = self.potencia_disparo.get()
-
-        if power == 0:
-            return
-
-        self.bluetooth.send_program(
-            program_motor_run(
-                "E",
-                -abs(power)
-            )
-        )
-
-        self.estado_mecanismos.set(
-            "Catapulta girando hacia atras..."
+        self.estado_robot.set(
+            f"Catapulta girando hacia atrás al {potencia} %."
         )
 
     # ========================================================
-    # DETENCION DE MOTORES
+    # AJUSTE MANUAL DE TENSION - MOTOR A
+    # ========================================================
+
+    def aumentar_tension(self):
+        if self.modo != "MANUAL":
+            return
+        potencia = self.potencia_tension.get()
+        self.bluetooth.send_program(
+            program_motor_run(MOTOR_TENSION, potencia)
+        )
+        self.estado_robot.set(
+            f"Aumentando tension al {potencia} % (motor {MOTOR_TENSION})."
+        )
+
+    def disminuir_tension(self):
+        if self.modo != "MANUAL":
+            return
+        potencia = self.potencia_tension.get()
+        self.bluetooth.send_program(
+            program_motor_run(MOTOR_TENSION, -potencia)
+        )
+        self.estado_robot.set(
+            f"Disminuyendo tension al {potencia} % (motor {MOTOR_TENSION})."
+        )
+
+    # ========================================================
+    # DETENCION
     # ========================================================
 
     def detener_puertos(self, ports):
-
-        self.bluetooth.send_program(
-            program_stop_ports(ports)
-        )
-
-        if "A" in ports or "E" in ports:
-
-            self.estado_mecanismos.set(
-                "Mecanismos detenidos."
-            )
-
-    def detener_mecanismos(self):
-
-        self.active_ports = None
-
-        self.detener_puertos(
-            ["A", "E"]
-        )
-
-    def detener_catapulta(self):
-
-        self.active_ports = None
-
-        self.detener_puertos(
-            ["E"]
-        )
+        self.bluetooth.send_program(program_stop_ports(ports))
 
     def detener_todo(self):
-
         self.active_ports = None
-
-        self.detener_puertos(
-            ["A", "B", "E", "F"]
+        self.modo = "DETENIDO"
+        self.bluetooth.send_program(
+            program_stop_ports(["A", "B", "F", "E"])
         )
-
-        self.estado_movimiento.set(
-            "Robot detenido"
-        )
-
-        self.estado_mecanismos.set(
-            "Todos los motores detenidos."
-        )
+        self.estado_modo.set("ROBOT DETENIDO")
+        self.estado_robot.set("Todos los motores detenidos.")
 
     # ========================================================
     # ESTADO Y CIERRE
     # ========================================================
 
     def check_connection(self):
+        if self.closing:
+            return
 
         if self.bluetooth.connected.is_set():
-
-            if self.estado_bluetooth.get().startswith(
-                "Iniciando"
-            ):
-
-                self.estado_bluetooth.set(
-                    "Bluetooth conectado."
-                )
-
+            if not self.estado_bluetooth.get().startswith("Conectado"):
+                self.estado_bluetooth.set("Bluetooth conectado.")
         elif self.bluetooth.ready.is_set():
-
-            if not self.bluetooth.connected.is_set():
-
-                self.estado_bluetooth.set(
-                    "No conectado. Revisa el Hub."
-                )
-
-        if self.root.winfo_exists():
-
-            self.root.after(
-                500,
-                self.check_connection
+            self.estado_bluetooth.set(
+                "No conectado. Revisa el Hub y la dirección Bluetooth."
             )
 
+        self.root.after(500, self.check_connection)
+
     def close(self):
+        if self.closing:
+            return
 
-        self.detener_todo()
-
-        self.root.after(
-            500,
-            self.finish_close
+        self.closing = True
+        self.active_ports = None
+        self.bluetooth.send_program(
+            program_stop_ports(["A", "B", "F", "E"])
         )
+        self.root.after(300, self._finish_close)
 
-    def finish_close(self):
-
+    def _finish_close(self):
         self.bluetooth.close()
         self.root.destroy()
 
@@ -866,9 +763,6 @@ class SpikeApp:
 # ============================================================
 
 if __name__ == "__main__":
-
     ventana = tk.Tk()
-
     app = SpikeApp(ventana)
-
     ventana.mainloop()
