@@ -21,7 +21,7 @@ SENSOR_COLOR = "C"
 SENSOR_DISTANCIA = "D"
 
 # ============================================================
-# CONFIGURACION DEL MODO AUTONOMO (PD CONTINUO)
+# CONFIGURACION DEL MODO AUTONOMO
 # ============================================================
 
 DISTANCIA_OBJETIVO_MM = 300
@@ -196,13 +196,12 @@ def program_stop_ports(ports):
 
 
 # ============================================================
-# PROGRAMA AUTONOMO (CONTROL PD ADAPTADO A SPIKE PRIME)
+# PROGRAMA AUTONOMO 1: SOLO SEGUIMIENTO DE LINEA (PD CONTINUO)
 # ============================================================
 
-PROGRAMA_AUTONOMO = f"""
+PROGRAMA_AUTONOMO_LINEA = f"""
 import motor
 import color_sensor
-import distance_sensor
 import color
 import runloop
 import time
@@ -213,11 +212,6 @@ PUERTO_IZQUIERDO = port.{MOTOR_IZQUIERDO}
 PUERTO_CATAPULTA = port.{MOTOR_CATAPULTA}
 PUERTO_TENSION = port.{MOTOR_TENSION}
 PUERTO_COLOR = port.{SENSOR_COLOR}
-PUERTO_DISTANCIA = port.{SENSOR_DISTANCIA}
-
-DISTANCIA_OBJETIVO = {DISTANCIA_OBJETIVO_MM}
-POTENCIA_CATAPULTA = {POTENCIA_CATAPULTA_AUTO}
-TIEMPO_DISPARO = {TIEMPO_DISPARO_MS}
 
 UMBRAL = {UMBRAL_REFLEXION}
 KP = {KP_PD}
@@ -246,20 +240,6 @@ def conducir_pd(velocidad, giro):
     motor.set_duty_cycle(PUERTO_IZQUIERDO, pot_izq)
 
 
-async def comprobar_objetivo():
-    distancia = distance_sensor.distance(PUERTO_DISTANCIA)
-
-    if 0 <= distancia <= DISTANCIA_OBJETIVO:
-        detener_ruedas()
-        motor.set_duty_cycle(PUERTO_CATAPULTA, POTENCIA_CATAPULTA)
-        await runloop.sleep_ms(TIEMPO_DISPARO)
-        motor.stop(PUERTO_CATAPULTA)
-        detener_ruedas()
-        return True
-
-    return False
-
-
 async def main():
     error_anterior = 0.0
     derivada = 0.0
@@ -271,16 +251,13 @@ async def main():
             detener_ruedas()
             break
 
-        # Revisa si hay objetivo dentro del rango en el puerto D
-        if await comprobar_objetivo():
-            break
-
         # Lectura continua en tiempo real de reflexión (0-100) en puerto C
         luz = float(color_sensor.reflection(PUERTO_COLOR))
         error = luz - UMBRAL
 
+        # Filtro derivativo suavizado para amortiguar irregularidades de pista
         cambio_instantaneo = error - error_anterior
-        derivada = (0.6 * derivada) + (0.4 * cambio_instantaneo)
+        derivada = (0.75 * derivada) + (0.25 * cambio_instantaneo)
         error_anterior = error
 
         giro = (error * KP) + (derivada * KD)
@@ -299,6 +276,46 @@ async def main():
     motor.stop(PUERTO_IZQUIERDO)
     motor.stop(PUERTO_CATAPULTA)
     motor.stop(PUERTO_TENSION)
+
+
+runloop.run(main())
+"""
+
+
+# ============================================================
+# PROGRAMA AUTONOMO 2: SOLO DISPARO DE CATAPULTA
+# ============================================================
+
+PROGRAMA_AUTONOMO_DISPARO = f"""
+import motor
+import distance_sensor
+import runloop
+from hub import port
+
+PUERTO_DERECHO = port.{MOTOR_DERECHO}
+PUERTO_IZQUIERDO = port.{MOTOR_IZQUIERDO}
+PUERTO_CATAPULTA = port.{MOTOR_CATAPULTA}
+PUERTO_DISTANCIA = port.{SENSOR_DISTANCIA}
+
+DISTANCIA_OBJETIVO = {DISTANCIA_OBJETIVO_MM}
+POTENCIA_CATAPULTA = {POTENCIA_CATAPULTA_AUTO}
+TIEMPO_DISPARO = {TIEMPO_DISPARO_MS}
+
+
+async def main():
+    # Asegurar que el robot esté completamente detenido antes de disparar
+    motor.stop(PUERTO_DERECHO)
+    motor.stop(PUERTO_IZQUIERDO)
+
+    # Esperar a detectar el objetivo dentro del rango configurado
+    while True:
+        distancia = distance_sensor.distance(PUERTO_DISTANCIA)
+        if 0 <= distancia <= DISTANCIA_OBJETIVO:
+            motor.set_duty_cycle(PUERTO_CATAPULTA, POTENCIA_CATAPULTA)
+            await runloop.sleep_ms(TIEMPO_DISPARO)
+            motor.stop(PUERTO_CATAPULTA)
+            break
+        await runloop.sleep_ms(20)
 
 
 runloop.run(main())
@@ -334,7 +351,7 @@ class SpikeApp:
         )
 
         self.root.title("LEGO SPIKE PRIME - Control Bluetooth")
-        self.root.geometry("700x980")
+        self.root.geometry("720x1000")
         self.root.resizable(True, True)
 
         self._build_gui()
@@ -375,7 +392,7 @@ class SpikeApp:
             fg="blue"
         ).pack(pady=6)
 
-        # Selección de modo
+        # Selección de modo (3 botones separados)
         frame_modos = tk.LabelFrame(
             self.root, text="MODOS DE FUNCIONAMIENTO",
             padx=10, pady=10
@@ -385,20 +402,30 @@ class SpikeApp:
         tk.Button(
             frame_modos,
             text="MODO MANUAL",
-            width=20,
+            width=18,
             height=2,
             command=self.activar_manual
-        ).pack(side="left", padx=8)
+        ).pack(side="left", padx=6, expand=True)
 
         tk.Button(
             frame_modos,
-            text="MODO AUTONOMO",
-            width=20,
+            text="AUTONOMO:\nSEGUIR LINEA",
+            width=18,
             height=2,
             bg="#2e8b57",
             fg="white",
-            command=self.activar_automatico
-        ).pack(side="right", padx=8)
+            command=self.activar_automatico_linea
+        ).pack(side="left", padx=6, expand=True)
+
+        tk.Button(
+            frame_modos,
+            text="AUTONOMO:\nDISPARAR",
+            width=18,
+            height=2,
+            bg="#d97706",
+            fg="white",
+            command=self.activar_automatico_disparo
+        ).pack(side="left", padx=6, expand=True)
 
         # Sensores
         frame_sensores = tk.LabelFrame(
@@ -408,15 +435,11 @@ class SpikeApp:
 
         tk.Label(
             frame_sensores,
-            text="Sensor de color: puerto C"
+            text="Sensor de color (puerto C): detiene línea en rojo/magenta"
         ).pack(anchor="w")
         tk.Label(
             frame_sensores,
-            text="Sensor de distancia: puerto D"
-        ).pack(anchor="w")
-        tk.Label(
-            frame_sensores,
-            text=f"Detección de objetivo: {DISTANCIA_OBJETIVO_MM} mm o menos"
+            text=f"Sensor de distancia (puerto D): dispara a {DISTANCIA_OBJETIVO_MM} mm o menos"
         ).pack(anchor="w")
 
         # Tracción manual
@@ -611,20 +634,32 @@ class SpikeApp:
         self.estado_modo.set("MODO MANUAL")
         self.estado_robot.set("Control manual habilitado.")
 
-    def activar_automatico(self):
+    def activar_automatico_linea(self):
         self.active_ports = None
-        self.modo = "AUTONOMO"
+        self.modo = "AUTONOMO_LINEA"
 
-        # Primero se detienen los motores y después se inicia
-        # el programa autónomo en el mismo slot del Hub.
         self.bluetooth.send_program(
             program_stop_ports(["A", "B", "F", "E"])
         )
-        self.bluetooth.send_program(PROGRAMA_AUTONOMO)
+        self.bluetooth.send_program(PROGRAMA_AUTONOMO_LINEA)
 
-        self.estado_modo.set("MODO AUTONOMO")
+        self.estado_modo.set("MODO AUTONOMO: SEGUIR LINEA")
         self.estado_robot.set(
-            "Siguiendo línea con PD y buscando objetivo..."
+            "Siguiendo línea con PD (sin disparo automático)..."
+        )
+
+    def activar_automatico_disparo(self):
+        self.active_ports = None
+        self.modo = "AUTONOMO_DISPARO"
+
+        self.bluetooth.send_program(
+            program_stop_ports(["A", "B", "F", "E"])
+        )
+        self.bluetooth.send_program(PROGRAMA_AUTONOMO_DISPARO)
+
+        self.estado_modo.set("MODO AUTONOMO: DISPARAR")
+        self.estado_robot.set(
+            f"Esperando objetivo a <= {DISTANCIA_OBJETIVO_MM} mm para disparar..."
         )
 
     # ========================================================
