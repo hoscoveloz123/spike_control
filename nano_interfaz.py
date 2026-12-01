@@ -323,7 +323,7 @@ runloop.run(main())
 
 
 # ============================================================
-# INTERFAZ TKINTER
+# INTERFAZ TKINTER CON BARRA DE DESPLAZAMIENTO
 # ============================================================
 
 class SpikeApp:
@@ -351,7 +351,7 @@ class SpikeApp:
         )
 
         self.root.title("LEGO SPIKE PRIME - Control Bluetooth")
-        self.root.geometry("720x1000")
+        self.root.geometry("740x750")
         self.root.resizable(True, True)
 
         self._build_gui()
@@ -372,21 +372,68 @@ class SpikeApp:
         if not self.closing:
             self.estado_bluetooth.set(message)
 
+    def _on_mousewheel(self, event):
+        if event.num == 4:
+            self.canvas.yview_scroll(-1, "units")
+        elif event.num == 5:
+            self.canvas.yview_scroll(1, "units")
+        elif event.delta:
+            self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
+
     def _build_gui(self):
+        # Contenedor principal con Canvas y Scrollbar vertical
+        container = tk.Frame(self.root)
+        container.pack(fill="both", expand=True)
+
+        self.canvas = tk.Canvas(container, highlightthickness=0)
+        scrollbar = tk.Scrollbar(
+            container, orient="vertical", command=self.canvas.yview
+        )
+        self.scrollable_frame = tk.Frame(self.canvas)
+
+        self.scrollable_frame.bind(
+            "<Configure>",
+            lambda e: self.canvas.configure(
+                scrollregion=self.canvas.bbox("all")
+            )
+        )
+
+        self.canvas_window = self.canvas.create_window(
+            (0, 0), window=self.scrollable_frame, anchor="nw"
+        )
+
+        self.canvas.bind(
+            "<Configure>",
+            lambda e: self.canvas.itemconfig(
+                self.canvas_window, width=e.width
+            )
+        )
+
+        self.canvas.configure(yscrollcommand=scrollbar.set)
+
+        self.canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        # Soporte rueda del ratón / touchpad (Linux X11/Wayland y Windows/macOS)
+        self.root.bind_all("<Button-4>", self._on_mousewheel)
+        self.root.bind_all("<Button-5>", self._on_mousewheel)
+        self.root.bind_all("<MouseWheel>", self._on_mousewheel)
+
+        # Contenido dentro de self.scrollable_frame
         tk.Label(
-            self.root,
+            self.scrollable_frame,
             text="LEGO SPIKE PRIME",
             font=("Arial", 23, "bold")
         ).pack(pady=8)
 
         tk.Label(
-            self.root,
+            self.scrollable_frame,
             textvariable=self.estado_bluetooth,
             wraplength=630
         ).pack(pady=4)
 
         tk.Label(
-            self.root,
+            self.scrollable_frame,
             textvariable=self.estado_modo,
             font=("Arial", 16, "bold"),
             fg="blue"
@@ -394,7 +441,7 @@ class SpikeApp:
 
         # Selección de modo (3 botones separados)
         frame_modos = tk.LabelFrame(
-            self.root, text="MODOS DE FUNCIONAMIENTO",
+            self.scrollable_frame, text="MODOS DE FUNCIONAMIENTO",
             padx=10, pady=10
         )
         frame_modos.pack(fill="x", padx=15, pady=7)
@@ -429,7 +476,7 @@ class SpikeApp:
 
         # Sensores
         frame_sensores = tk.LabelFrame(
-            self.root, text="SENSORES", padx=10, pady=8
+            self.scrollable_frame, text="SENSORES", padx=10, pady=8
         )
         frame_sensores.pack(fill="x", padx=15, pady=6)
 
@@ -444,7 +491,7 @@ class SpikeApp:
 
         # Tracción manual
         frame_drive = tk.LabelFrame(
-            self.root,
+            self.scrollable_frame,
             text="TRACCION MANUAL - B derecha / F izquierda",
             padx=10, pady=8
         )
@@ -482,7 +529,7 @@ class SpikeApp:
 
         # Catapulta manual
         frame_catapulta = tk.LabelFrame(
-            self.root,
+            self.scrollable_frame,
             text="CATAPULTA MANUAL - MOTOR E",
             padx=10, pady=8
         )
@@ -518,7 +565,7 @@ class SpikeApp:
 
         # Control manual de tension - motor A
         frame_tension = tk.LabelFrame(
-            self.root,
+            self.scrollable_frame,
             text="AJUSTE DE TENSION - MOTOR A",
             padx=10, pady=8
         )
@@ -554,7 +601,7 @@ class SpikeApp:
 
         # Parada general y estado
         tk.Button(
-            self.root,
+            self.scrollable_frame,
             text="PARADA DE EMERGENCIA",
             font=("Arial", 14, "bold"),
             bg="red",
@@ -564,14 +611,14 @@ class SpikeApp:
         ).pack(fill="x", padx=25, pady=12)
 
         tk.Label(
-            self.root,
+            self.scrollable_frame,
             textvariable=self.estado_robot,
             font=("Arial", 10),
             wraplength=620
         ).pack(pady=4)
 
         tk.Label(
-            self.root,
+            self.scrollable_frame,
             text=(
                 "Los controles manuales funcionan mientras mantienes "
                 "pulsado el botón. Suéltalo para detener el motor. "
